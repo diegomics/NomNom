@@ -6,7 +6,7 @@ r"""
 # See https://github.com/diegomics/NomNom
 # Code cleaning, improvement & polishing using AI tools ;P
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 import pandas as pd
 import numpy as np
@@ -2097,26 +2097,50 @@ class TableAnalyzer:
                 if not placed:
                     best_level = len(hierarchy_columns) - 1
                     placed = True
-            
+
+
             # If not placed by domain knowledge, use data-driven approach
             if not placed:
-                # Find where property becomes constant by checking from deepest to shallowest
+                # Walk levels shallow->deep. The shallowest level at which the property
+                # is constant within groups is normally where it belongs.
+                shallowest_constant = None
+                all_levels_constant = True
                 for level in range(len(hierarchy_columns)):
                     group_cols = hierarchy_columns[:level + 1]
-                    
-                    # Check if property is constant within groups at this level
                     is_constant = True
                     for _, group in df.groupby(group_cols, dropna=False):
-                        # Get non-null unique values
                         unique_vals = group[prop_col].dropna().unique()
                         if len(unique_vals) > 1:
-                            # Property varies within this group, need deeper level
                             is_constant = False
                             break
-                    
-                    if is_constant:
-                        best_level = level
-                        break
+                    if is_constant and shallowest_constant is None:
+                        shallowest_constant = level
+                    if not is_constant:
+                        all_levels_constant = False
+
+                if shallowest_constant is None:
+                    # Never constant - place at the deepest level
+                    best_level = len(hierarchy_columns) - 1
+                elif all_levels_constant:
+                    # Ambiguous: constant at every level (e.g. single row, or genuinely
+                    # uniform data). Tiebreak using column order in the source table:
+                    # attach to the nearest hierarchy column to the left of the
+                    # property column in the original ordering.
+                    df_cols = list(df.columns)
+                    try:
+                        prop_pos = df_cols.index(prop_col)
+                    except ValueError:
+                        prop_pos = len(df_cols)
+                    left_level = 0
+                    for idx, hcol in enumerate(hierarchy_columns):
+                        try:
+                            if df_cols.index(hcol) < prop_pos:
+                                left_level = idx
+                        except ValueError:
+                            continue
+                    best_level = left_level
+                else:
+                    best_level = shallowest_constant
             
             placement[prop_col] = best_level
         
