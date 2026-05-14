@@ -6,7 +6,7 @@ r"""
 # See https://github.com/diegomics/NomNom
 # Code cleaning, improvement & polishing using AI tools ;P
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 import pandas as pd
 import numpy as np
@@ -1276,7 +1276,8 @@ class TableAnalyzer:
 
     def analyze_file(self, file_path: str, attributes_file_path: str = None, 
                 sanitise_fields: bool = False, overwrite_attributes: bool = False,
-                validate_paths: bool = False, discover_paths: bool = False) -> Dict[str, Any]:
+                validate_paths: bool = False, discover_paths: bool = False,
+                force_defaults: bool = False) -> Dict[str, Any]:
         """
         Analyze a table file and return detailed information about its structure,
         validate data according to specific requirements, and prepare a hierarchical
@@ -1289,6 +1290,7 @@ class TableAnalyzer:
             overwrite_attributes: Whether to regenerate attributes file ignoring existing one
             validate_paths: Whether to validate that all file paths in the output exist
             discover_paths: Whether to expand glob patterns (*, ?, []) in path columns to actual file paths
+            force_defaults: Whether to enforce canonical placement of known properties and error on inconsistencies
         """
         # Reset state
         self.warnings = []
@@ -1296,6 +1298,7 @@ class TableAnalyzer:
         self.structured_data = {}
         self.analysis_results = {"file_info": {}, "warnings": [], "errors": []}
         self.inferred_column_types = {}
+        self.force_defaults = force_defaults
         
         # Store the custom attributes file path if provided
         if attributes_file_path:
@@ -2032,118 +2035,153 @@ class TableAnalyzer:
                                     property_columns: List[str]) -> Dict[str, int]:
         """
         Determine at which hierarchy level each property should be placed.
-        Enhanced with domain knowledge about genomic data relationships.
-        FIXED: Better placement logic based on where properties actually vary.
+
+        Default mode: placement is driven by data shape (the shallowest hierarchy
+        level at which the property is constant within groups) with column order
+        in the source table used as a tiebreaker for ambiguous cases.
+
+        --force-defaults mode: a hardcoded keyword dictionary forces known
+        properties (asm_file, sex_chr, read_files, sample_name, ...) to their
+        canonical hierarchy levels. The data is then validated against those
+        placements; if any property varies within its assigned group, an error
+        is recorded and no YAML is produced.
         """
         placement = {}
-        
-        # Domain knowledge: which properties belong to which entity types
-        # Map properties to their expected hierarchy level
+        force_defaults = getattr(self, 'force_defaults', False)
+
+        # Domain knowledge: which properties belong to which entity types.
+        # Only consulted when --force-defaults is set.
         property_associations = {
-            # Assembly-level properties (usually with asm_id)
-            'assembly': ['asm_file', 'assembly_file', 'genome_file', 'sex_chr', 
-                        'chromosome', 'masking', 'mask', 'reference', 'related_sp', 'related_species'],
-            # Sample-level properties (usually with sample_id)  
-            'sample': ['sample_name', 'individual', 'tissue', 'population'],
-            # Read-level properties (usually with read_type or deepest level)
-            'reads': ['read_files', 'reads_path', 'trim_qc', 'read_qc', 'trim', 
+            'assembly': ['asm_file', 'assembly_file', 'genome_file', 'sex_chr',
+                        'masking', 'mask', 'reference', 'related_sp', 'related_species'],
+            'sample': ['sample_name', 'sample_sex', 'individual', 'tissue', 'population'],
+            'reads': ['read_files', 'reads_path', 'trim_qc', 'read_qc', 'trim',
                     'adapter', 'quality', 'coverage', 'read_paths']
         }
-        
-        # Create a mapping of hierarchy column names to their indices
+
         hierarchy_map = {col: i for i, col in enumerate(hierarchy_columns)}
-        
+
+        def _is_constant_within(level: int, prop_col: str) -> bool:
+            """True if prop_col has at most one non-null value within each
+            group defined by hierarchy_columns[:level + 1]."""
+            group_cols = hierarchy_columns[:level + 1]
+            for _, group in df.groupby(group_cols, dropna=False):
+                if len(group[prop_col].dropna().unique()) > 1:
+                    return False
+            return True
+
+        def _conflicting_groups(level: int, prop_col: str):
+            """Return list of (group_key, conflicting_values) where prop_col is
+            not constant within the group at the given level."""
+            group_cols = hierarchy_columns[:level + 1]
+            conflicts = []
+            for key, group in df.groupby(group_cols, dropna=False):
+                vals = list(group[prop_col].dropna().unique())
+                if len(vals) > 1:
+                    conflicts.append((key, vals))
+            return conflicts
+
         for prop_col in property_columns:
             prop_lower = prop_col.lower()
-            best_level = len(hierarchy_columns) - 1  # Default to deepest
-            placed = False
-            
-            # First, try domain knowledge placement
-            # Check assembly-level properties
-            if any(term in prop_lower for term in property_associations['assembly']):
-                # Find the asm_id level if it exists
-                for hier_col in ['asm_id', 'assembly_id', 'assembly', 'genome_id', 'genome']:
-                    if hier_col in hierarchy_map:
-                        best_level = hierarchy_map[hier_col]
-                        placed = True
-                        break
-                # If no asm_id level found but it's an assembly property, place after first level
-                if not placed and len(hierarchy_columns) > 1:
-                    best_level = 1
-                    placed = True
-            
-            # Check sample-level properties  
-            elif any(term in prop_lower for term in property_associations['sample']):
-                # Find the sample_id level if it exists
-                for hier_col in ['sample_id', 'sample', 'library_id', 'library', 'individual_id']:
-                    if hier_col in hierarchy_map:
-                        best_level = hierarchy_map[hier_col]
-                        placed = True
-                        break
-                # If no sample_id level found, place at second-to-last level
-                if not placed and len(hierarchy_columns) > 2:
-                    best_level = len(hierarchy_columns) - 2
-                    placed = True
-                    
-            # Check read-level properties
-            elif any(term in prop_lower for term in property_associations['reads']):
-                # These go at the deepest level or with read_type
-                for hier_col in ['read_type', 'seq_type', 'data_type', 'sequencing_type']:
-                    if hier_col in hierarchy_map:
-                        best_level = hierarchy_map[hier_col]
-                        placed = True
-                        break
-                # Default to deepest level for read properties
-                if not placed:
-                    best_level = len(hierarchy_columns) - 1
-                    placed = True
+            best_level = len(hierarchy_columns) - 1  # default to deepest
+            placed_by_defaults = False
 
-
-            # If not placed by domain knowledge, use data-driven approach
-            if not placed:
-                # Walk levels shallow->deep. The shallowest level at which the property
-                # is constant within groups is normally where it belongs.
-                shallowest_constant = None
-                all_levels_constant = True
-                for level in range(len(hierarchy_columns)):
-                    group_cols = hierarchy_columns[:level + 1]
-                    is_constant = True
-                    for _, group in df.groupby(group_cols, dropna=False):
-                        unique_vals = group[prop_col].dropna().unique()
-                        if len(unique_vals) > 1:
-                            is_constant = False
+            # --- Dictionary placement (only in --force-defaults mode) ---
+            if force_defaults:
+                if any(term in prop_lower for term in property_associations['assembly']):
+                    for hier_col in ['asm_id', 'assembly_id', 'assembly', 'genome_id', 'genome']:
+                        if hier_col in hierarchy_map:
+                            best_level = hierarchy_map[hier_col]
+                            placed_by_defaults = True
                             break
-                    if is_constant and shallowest_constant is None:
-                        shallowest_constant = level
-                    if not is_constant:
-                        all_levels_constant = False
+                    if not placed_by_defaults and len(hierarchy_columns) > 1:
+                        best_level = 1
+                        placed_by_defaults = True
 
-                if shallowest_constant is None:
-                    # Never constant - place at the deepest level
+                elif any(term in prop_lower for term in property_associations['sample']):
+                    for hier_col in ['sample_id', 'sample', 'library_id', 'library', 'individual_id']:
+                        if hier_col in hierarchy_map:
+                            best_level = hierarchy_map[hier_col]
+                            placed_by_defaults = True
+                            break
+                    if not placed_by_defaults and len(hierarchy_columns) > 2:
+                        best_level = len(hierarchy_columns) - 2
+                        placed_by_defaults = True
+
+                elif any(term in prop_lower for term in property_associations['reads']):
+                    for hier_col in ['read_type', 'seq_type', 'data_type', 'sequencing_type']:
+                        if hier_col in hierarchy_map:
+                            best_level = hierarchy_map[hier_col]
+                            placed_by_defaults = True
+                            break
+                    if not placed_by_defaults:
+                        best_level = len(hierarchy_columns) - 1
+                        placed_by_defaults = True
+
+                # Validate that the data actually respects this forced placement.
+                if placed_by_defaults and not _is_constant_within(best_level, prop_col):
+                    level_name = hierarchy_columns[best_level]
+                    conflicts = _conflicting_groups(best_level, prop_col)
+                    detail_lines = []
+                    for key, vals in conflicts[:5]:  # cap the report at 5 conflicts
+                        key_str = key if not isinstance(key, tuple) else " / ".join(str(k) for k in key)
+                        detail_lines.append(f"      {level_name} '{key_str}' has values: {vals}")
+                    detail = "\n".join(detail_lines)
+                    extra = "" if len(conflicts) <= 5 else f"\n      ... and {len(conflicts) - 5} more"
+                    self.errors.append(
+                        f"--force-defaults expects '{prop_col}' to be constant within each "
+                        f"{level_name}, but it varies:\n{detail}{extra}\n"
+                        f"      Either fix the input table so '{prop_col}' is consistent "
+                        f"within each {level_name}, or re-run without --force-defaults "
+                        f"to let column order and data shape drive placement."
+                    )
+                    # still record the placement so the error message above is meaningful;
+                    # the YAML write will be skipped because self.errors is non-empty.
+
+            # --- Data-driven placement (default mode, or unmatched in force mode) ---
+            if not placed_by_defaults:
+                # Find every level at which the property is constant within groups.
+                constant_levels = [
+                    level for level in range(len(hierarchy_columns))
+                    if _is_constant_within(level, prop_col)
+                ]
+
+                if not constant_levels:
+                    # Never constant → fallback to deepest level.
                     best_level = len(hierarchy_columns) - 1
-                elif all_levels_constant:
-                    # Ambiguous: constant at every level (e.g. single row, or genuinely
-                    # uniform data). Tiebreak using column order in the source table:
-                    # attach to the nearest hierarchy column to the left of the
-                    # property column in the original ordering.
+                else:
+                    # Among constant levels, pick the one whose hierarchy column is
+                    # the rightmost one appearing to the LEFT of the property column
+                    # in the source table. This honors the table's column order as
+                    # the author's intent, while only considering levels where the
+                    # data actually supports the placement.
                     df_cols = list(df.columns)
                     try:
                         prop_pos = df_cols.index(prop_col)
                     except ValueError:
                         prop_pos = len(df_cols)
-                    left_level = 0
-                    for idx, hcol in enumerate(hierarchy_columns):
+
+                    chosen = None
+                    chosen_hpos = -1
+                    for level in constant_levels:
+                        hcol = hierarchy_columns[level]
                         try:
-                            if df_cols.index(hcol) < prop_pos:
-                                left_level = idx
+                            hpos = df_cols.index(hcol)
                         except ValueError:
                             continue
-                    best_level = left_level
-                else:
-                    best_level = shallowest_constant
-            
+                        if hpos < prop_pos and hpos > chosen_hpos:
+                            chosen = level
+                            chosen_hpos = hpos
+
+                    if chosen is not None:
+                        best_level = chosen
+                    else:
+                        # No constant-level hierarchy column is to the left of the
+                        # property column → fallback to shallowest constant level.
+                        best_level = constant_levels[0]
+
             placement[prop_col] = best_level
-        
+
         return placement
 
 
@@ -4030,6 +4068,15 @@ def main():
     
     # Other options
     parser.add_argument(
+        "--force-defaults",
+        help="Force placement of known properties (asm_file, sex_chr, masking, "
+             "read_files, sample_name, etc.) at their canonical hierarchy levels "
+             "regardless of column order. NomNom will refuse to write the YAML if "
+             "the input data is inconsistent with these placements (e.g. two samples "
+             "share an assembly but report different sex_chr values).",
+        action="store_true"
+    )
+    parser.add_argument(
         "--quiet", "-q",
         help="Suppress console output, only save files",
         action="store_true"
@@ -4068,7 +4115,8 @@ def main():
             # Process with specified options - pass the new flag
             results = analyzer.analyze_file(args.file, args.attributes, 
                                           args.sanitise_fields, args.overwrite_attributes,
-                                          args.validate_paths, args.discover_paths)
+                                          args.validate_paths, args.discover_paths,
+                                          args.force_defaults)
             
             if results is None or analyzer.errors:
                 if not args.quiet:
