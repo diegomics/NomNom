@@ -53,7 +53,9 @@ _NomNom_ is a little Python tool that can ingest a genomic data table and conver
 - **Multiple libraries**: `Path1: libA_1.fq, libA_2.fq; Path2: libB_1.fq, libB_2.fq`
 - **Accession number support**: recognizes and properly handles SRR*, ERR*, DRR*, GCA_*, GCF_* accessions as individual paths
 - **Auto-pairing detection**: recognizes paired patterns even without read type info
-- **Flexible pairing**: handles 2, 4, 6+ files with smart matching
+- **Flexible pairing**: handles 2, 4, 6+ files. List them as `forward1, reverse1, forward2, reverse2`: this order is checked first, and then the names (R1/R2, F/R, _1/_2...)
+- **Odd number of files**: cannot be paired, so each file gets its own `Path` (with a warning if the read type is paired-end)
+- **Never paired**: long reads (HiFi, ONT, Pore-C, CiFi, CycloneSEQ...), single-end reads (`Illumina SE`, `single-end`), alignments and variants (.bam, .cram, .sam, .vcf, .bcf), assemblies and other FASTA files (.fa, .fasta, .fna) that are not in a column for reads get one `Path` each
 - **Consistent formatting**: all file references use Path1, Path2, etc. structure
 - **Context-aware path detection**: distinguishes actual file paths from categorical data
 - **Glob pattern expansion**: `--discover-paths` flag automatically expands wildcards (*, ?, []) to actual file paths
@@ -70,7 +72,7 @@ _NomNom_ is a little Python tool that can ingest a genomic data table and conver
 #### Attributes System
 - **Auto-generation**: creates .attributes files with column metadata
 - **Simple format**: e.g. `sp_name: category (missing = None); mandatory; sanitise`
-- **Type validation**: validates data against defined constraints
+- **Type validation**: stops if the table and the file given with `-a` do not match (see [Attributes File](#3-attributes-file))
 - **Default values**: provides appropriate defaults for missing data
 - **Preservation**: maintains existing attributes while adding new ones
 - **Mandatory field detection**: automatically identifies required columns
@@ -201,8 +203,8 @@ column_name: type (missing = default); mandatory
 - `integer`: whole numbers
 - `boolean`: true/false values
 - `path`: file paths (auto-detects single vs. multiple, handles accessions)
-- `simple_path`: single file path per entry
-- `complex_path`: multiple or paired file paths
+- `simple_path`: single file path per entry (several files in a cell are never paired)
+- `complex_path`: multiple or paired file paths (paired as `forward1, reverse1, forward2, reverse2`, also if the names do not tell; long reads, .bam, .vcf and similar are still never paired)
 - `category`: categorical data with limited unique values
 
 #### Example Attributes File
@@ -222,8 +224,31 @@ kmer_size: integer (missing = auto)
 - `property`: force column to be treated as property (not hierarchy)
 - `sanitise`: replace spaces and special characters with underscores in this column's values
 
+Lines starting with `#` are comments (unless the table has a column with that name, like `#sample`).
+
+The settings are for the whole column. If a single row is different, change it in the table, e.g. with another read type or with one file per row.
+
+#### Using Your Own File (`-a`)
+A file given with `-a` is never changed, and the table has to match it. NomNom stops with an error, without writing the YAML, if:
+- the file does not exist
+- a column is in the table but not in the file, or in the file but not in the table (it can be empty)
+- a value is not of the type given, e.g. `abc` in an `integer` column (`auto`, `-` and empty cells are fine)
+- the file has a type or a setting that NomNom does not know, e.g. a typo
+
+```
+❌ The table does not match the attributes file my_custom.attributes
+❌ Columns in the table but not in the attributes file: read_file
+❌ Columns in the attributes file but not in the table: read_files
+```
+
+Paired columns can be given by their names in the table (`Reads_R1` and `Reads_R2`) or by the merged name (`Reads_Rx`).
+
 #### Auto-Generation
 If no attributes file exists, NomNom will automatically create one (`{input_file}.attributes`) using smart detection. You can then edit it to refine the behavior.
+
+The first run uses the detected types and the next ones follow this file, so the YAML can differ a bit. Check the file and run NomNom again.
+
+If the table gets new columns, NomNom adds them to this file and keeps the rest.
 
 To regenerate an attributes file using current smart detection:
 ```bash
@@ -241,4 +266,3 @@ python NomNom.py --overwrite-attributes my_table.csv
 5. **Structure Building**: Create hierarchical organization with semantic property placement
 6. **Consistency Enforcement**: Ensure all entries have identical field structure
 7. **Output Generation**: Clean data and export to YAML with proper formatting
-

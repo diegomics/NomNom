@@ -18,11 +18,12 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.14",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "pandas>=2.3",
+    "pandas>=2.3,<3",
     "numpy>=2.3",
     "openpyxl>=3.1",
     "xlrd>=2.0",
